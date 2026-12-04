@@ -136,9 +136,10 @@ type quicClientFactory struct {
 }
 
 func (f *quicClientFactory) CreateClientTransport(cfg TransportClientConfig) (ClientTransport, error) {
-	// 缓存键：区分不同的远端地址、TLS 参数和 QUIC 窗口/超时配置
-	key := fmt.Sprintf("%s|%s|%v|%d|%d|%d|%d|%d|%v|%d",
+	// 缓存键：区分不同的远端地址、TLS 参数、ListenConfig、拥塞控制与 QUIC 窗口/超时配置
+	key := fmt.Sprintf("%s|%s|%v|%p|%s|%s|%d|%d|%d|%d|%d|%v|%d",
 		cfg.RemoteAddr, cfg.ServerName, cfg.Insecure,
+		cfg.ListenConfig, cfg.QUICCongestionType, cfg.QUICBBRProfile,
 		cfg.QUICInitialStreamReceiveWindow, cfg.QUICMaxStreamReceiveWindow,
 		cfg.QUICInitialConnReceiveWindow, cfg.QUICMaxConnReceiveWindow,
 		cfg.QUICMaxIdleTimeout, cfg.QUICDisablePathMTUDiscovery,
@@ -170,7 +171,7 @@ func (f *quicClientFactory) CreateClientTransport(cfg TransportClientConfig) (Cl
 	// 二次检查：另一个 goroutine 可能已经创建了新的有效 transport。
 	// 注意：不使用 defer 释放锁，以便在锁外关闭失效的旧 transport（Close 含网络 I/O）。
 	f.mu.Lock()
-	var stale *QUICClientTransport
+	var stale []*QUICClientTransport
 	if existing, ok := f.cache[key]; ok {
 		existing.mu.Lock()
 		alive := existing.isAlive()
@@ -179,16 +180,51 @@ func (f *quicClientFactory) CreateClientTransport(cfg TransportClientConfig) (Cl
 			f.mu.Unlock()
 			return existing, nil
 		}
-		stale = existing
+		stale = append(stale, existing)
+		delete(f.cache, key)
+	}
+	for k, cached := range f.cache {
+		cached.mu.Lock()
+		alive := cached.isAlive()
+		cached.mu.Unlock()
+		if !alive {
+			stale = append(stale, cached)
+			delete(f.cache, k)
+		}
 	}
 	f.cache[key] = newT
 	f.mu.Unlock()
 
 	// 在锁外关闭失效的旧 transport，避免 QUIC 连接资源（socket、goroutine）泄漏。
-	if stale != nil {
-		stale.Close()
+	for _, s := range stale {
+		_ = s.Close()
 	}
 	return newT, nil
+}
+
+func (f *quicClientFactory) closeAll() {
+	f.mu.Lock()
+	if len(f.cache) == 0 {
+		f.mu.Unlock()
+		return
+	}
+	toClose := make([]*QUICClientTransport, 0, len(f.cache))
+	for k, cached := range f.cache {
+		toClose = append(toClose, cached)
+		delete(f.cache, k)
+	}
+	f.mu.Unlock()
+
+	for _, t := range toClose {
+		_ = t.Close()
+	}
+}
+
+// CloseAllClientTransports closes and evicts all cached client transports (e.g. QUIC).
+func (tm *TransportManager) CloseAllClientTransports() {
+	if factory, ok := tm.clientFactories[TransportQUIC].(*quicClientFactory); ok && factory != nil {
+		factory.closeAll()
+	}
 }
 
 var globalTransportManager = NewTransportManager()

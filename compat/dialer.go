@@ -543,6 +543,44 @@ func ensureLeadingSlash(path string) string {
 	return path
 }
 
+func handshakeDeadline(ctx context.Context, fallback time.Duration) time.Time {
+	deadline := time.Now().Add(fallback)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		return ctxDeadline
+	}
+	return deadline
+}
+
+func withDeadline(
+	ctx context.Context,
+	setDeadline func(time.Time) error,
+	fallback time.Duration,
+	fn func() error,
+) error {
+	_ = setDeadline(handshakeDeadline(ctx, fallback))
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = setDeadline(time.Now())
+	})
+	err := fn()
+	canceled := !stopCancel()
+	if err != nil {
+		if canceled && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	if canceled && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	_ = setDeadline(time.Time{})
+	return nil
+}
+
+// CloseAllTransports closes and evicts all cached client transports (e.g. persistent QUIC).
+func CloseAllTransports() {
+	transport.GetTransportManager().CloseAllClientTransports()
+}
+
 func connect(ctx context.Context, cfg *splitedConnectDialConfig) (*websocket.Conn, error) {
 	wsConfig, err := createWebsocketConfig(cfg.ConnectDialConfig)
 	if err != nil {
@@ -582,9 +620,19 @@ func connect(ctx context.Context, cfg *splitedConnectDialConfig) (*websocket.Con
 		dialConn = tlsConn
 	}
 
-	ws, err := websocket.NewClient(wsConfig, dialConn)
+	// Bound uTLS handshake + HTTP Upgrade so stalled nodes cannot leak goroutines/sockets.
+	var ws *websocket.Conn
+	err = withDeadline(ctx, dialConn.SetDeadline, 10*time.Second, func() error {
+		var wsErr error
+		ws, wsErr = websocket.NewClient(wsConfig, dialConn)
+		return wsErr
+	})
 	if err != nil {
-		dialConn.Close()
+		if ws != nil {
+			ws.Close()
+		} else {
+			dialConn.Close()
+		}
 		return nil, err
 	}
 
@@ -904,8 +952,15 @@ func dialTransportConnection(ctx context.Context, cfg ConnectConfig, addr string
 	if cfg.UDP {
 		protocolByte = 0x02
 	}
-	if _, err := conn.Write([]byte{protocolByte}); err != nil {
+	err = withDeadline(ctx, conn.SetWriteDeadline, 10*time.Second, func() error {
+		_, writeErr := conn.Write([]byte{protocolByte})
+		return writeErr
+	})
+	if err != nil {
 		conn.Close()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to write protocol byte: %w", err)
 	}
 

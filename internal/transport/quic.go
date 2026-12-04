@@ -240,13 +240,41 @@ func (qst *QUICServerTransport) Close() error {
 // 持有一个持久 QUIC 连接，每次 Dial 在该连接上开新流（stream multiplexing），
 // 避免每次建立隧道都触发 TLS 1.3 完整握手（高延迟场景代价显著）。
 // 当底层连接断开时，下次 Dial 自动重建。
+type quicConnHandle struct {
+	conn  *quic.Conn
+	tr    *quic.Transport // ListenConfig 路径创建的 QUIC transport
+	pconn net.PacketConn  // ListenConfig 路径创建的底层 UDP socket
+}
+
+func (h *quicConnHandle) close() error {
+	if h == nil {
+		return nil
+	}
+	var err error
+	if h.conn != nil {
+		err = h.conn.CloseWithError(0, "transport closed")
+	}
+	if h.tr != nil {
+		_ = h.tr.Close()
+	}
+	if h.pconn != nil {
+		_ = h.pconn.Close()
+	}
+	return err
+}
+
+// QUICClientTransport QUIC 客户端传输实现。
+//
+// 持有一个持久 QUIC 连接，每次 Dial 在该连接上开新流（stream multiplexing），
+// 避免每次建立隧道都触发 TLS 1.3 完整握手（高延迟场景代价显著）。
+// 当底层连接断开时，下次 Dial 自动重建。
 type QUICClientTransport struct {
 	config      TransportClientConfig
-	mu          sync.Mutex   // 保护 conn 和 closed 字段；持有时间短
-	reconnectMu sync.Mutex   // 序列化重连操作（持有期间可能阻塞 dialNewConn）
-	conn        *quic.Conn   // 持久复用的 QUIC 连接；nil 表示尚未建立或已失效
-	tlsCfg      *tls.Config  // 预构建，不可变，避免每次 Dial 重复分配
-	quicCfg     *quic.Config // 预构建，不可变
+	mu          sync.Mutex      // 保护 handle 和 closed 字段；持有时间短
+	reconnectMu sync.Mutex      // 序列化重连操作（持有期间可能阻塞 dialNewConn）
+	handle      *quicConnHandle // 持久复用的 QUIC 连接及其底层资源；nil 表示尚未建立或已失效
+	tlsCfg      *tls.Config     // 预构建，不可变，避免每次 Dial 重复分配
+	quicCfg     *quic.Config    // 预构建，不可变
 	closed      bool
 }
 
@@ -303,7 +331,7 @@ func NewQUICClientTransport(cfg TransportClientConfig) (*QUICClientTransport, er
 // isAlive 在持有外部锁的情况下安全检查 transport 是否可用。
 // 调用者必须持有 mu。
 func (qct *QUICClientTransport) isAlive() bool {
-	return !qct.closed && (qct.conn == nil || qct.conn.Context().Err() == nil)
+	return !qct.closed && (qct.handle == nil || qct.handle.conn == nil || qct.handle.conn.Context().Err() == nil)
 }
 
 // applyCongestion applies the configured congestion control to a QUIC connection.
@@ -330,41 +358,72 @@ func applyCongestion(conn *quic.Conn, initialPacketSize uint16, congestionType, 
 	}
 }
 
+// takeDeadHandleLocked detaches qct.handle if its QUIC connection is dead and returns it
+// so the caller can close resources outside qct.mu. Caller must hold qct.mu.
+func (qct *QUICClientTransport) takeDeadHandleLocked() (*quic.Conn, *quicConnHandle) {
+	if qct.handle == nil || qct.handle.conn == nil {
+		return nil, nil
+	}
+	if qct.handle.conn.Context().Err() != nil {
+		dead := qct.handle
+		qct.handle = nil
+		return nil, dead
+	}
+	return qct.handle.conn, nil
+}
+
+func (qct *QUICClientTransport) dropHandleIfMatch(target *quic.Conn) {
+	qct.mu.Lock()
+	var dead *quicConnHandle
+	if qct.handle != nil && qct.handle.conn == target {
+		dead = qct.handle
+		qct.handle = nil
+	}
+	qct.mu.Unlock()
+	_ = dead.close()
+}
+
 // dialNewConn 建立全新的 QUIC 连接。只读取不可变字段（config/tlsCfg/quicCfg），无需持锁。
-func (qct *QUICClientTransport) dialNewConn(ctx context.Context) (*quic.Conn, error) {
+func (qct *QUICClientTransport) dialNewConn(ctx context.Context) (*quicConnHandle, error) {
 	pktSize := qct.quicCfg.InitialPacketSize
+	dialCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
 	if qct.config.ListenConfig != nil {
-		pconn, err := qct.config.ListenConfig.ListenPacket(ctx, "udp", "")
+		addr, err := net.ResolveUDPAddr("udp", qct.config.RemoteAddr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve remote addr: %w", err)
+		}
+		pconn, err := qct.config.ListenConfig.ListenPacket(dialCtx, "udp", "")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create UDP socket: %w", err)
 		}
 		tr := &quic.Transport{Conn: pconn}
-		addr, err := net.ResolveUDPAddr("udp", qct.config.RemoteAddr)
+		conn, err := tr.Dial(dialCtx, addr, qct.tlsCfg, qct.quicCfg)
 		if err != nil {
-			pconn.Close()
-			return nil, fmt.Errorf("failed to resolve remote addr: %w", err)
-		}
-		conn, err := tr.Dial(ctx, addr, qct.tlsCfg, qct.quicCfg)
-		if err != nil {
-			pconn.Close()
+			_ = tr.Close()
+			_ = pconn.Close()
 			return nil, err
 		}
 		applyCongestion(conn, pktSize, qct.config.QUICCongestionType, qct.config.QUICBBRProfile)
-		return conn, nil
+		return &quicConnHandle{conn: conn, tr: tr, pconn: pconn}, nil
 	}
-	conn, err := quic.DialAddr(ctx, qct.config.RemoteAddr, qct.tlsCfg, qct.quicCfg)
+	conn, err := quic.DialAddr(dialCtx, qct.config.RemoteAddr, qct.tlsCfg, qct.quicCfg)
 	if err != nil {
 		return nil, err
 	}
 	applyCongestion(conn, pktSize, qct.config.QUICCongestionType, qct.config.QUICBBRProfile)
-	return conn, nil
+	return &quicConnHandle{conn: conn}, nil
 }
 
 // Dial 在持久 QUIC 连接上开一个新流。首次调用建立连接；后续调用复用连接，
 // 无需重新握手（stream multiplexing）。连接断开时自动重建。
 //
 // 并发设计：
-//   - mu 仅用于原子读取/清零 conn 字段（持有时间极短，微秒级）
+//   - mu 仅用于原子读取/清零 handle 字段（持有时间极短，微秒级）
 //   - OpenStreamSync 始终在 reconnectMu 之外调用，允许多个 goroutine 同时在同一
 //     QUIC 连接上并发开流，互不阻塞（quic.Connection 的方法是 goroutine-safe）
 //   - reconnectMu 仅在 dialNewConn 期间持有，序列化重连操作，确保最多一个
@@ -377,24 +436,21 @@ func (qct *QUICClientTransport) Dial(ctx context.Context) (net.Conn, error) {
 		qct.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	conn := qct.conn
-	if conn != nil && conn.Context().Err() != nil {
-		qct.conn = nil
-		conn = nil
-	}
+	conn, dead := qct.takeDeadHandleLocked()
 	qct.mu.Unlock()
+	_ = dead.close()
 
 	if conn != nil {
 		stream, err := conn.OpenStreamSync(ctx) // 无锁调用，并发安全
 		if err == nil {
 			return &quicStreamConn{stream: stream, conn: conn}, nil
 		}
-		// 连接已失效，清零缓存
-		qct.mu.Lock()
-		if qct.conn == conn {
-			qct.conn = nil
+		// 仅在底层 QUIC 连接已失效或非调用方 ctx 取消时才清理共享连接
+		if conn.Context().Err() != nil || ctx.Err() == nil {
+			qct.dropHandleIfMatch(conn)
+		} else {
+			return nil, err
 		}
-		qct.mu.Unlock()
 	}
 
 	// 慢路径：需要重建连接；用 reconnectMu 序列化 dialNewConn，防止多个 goroutine
@@ -409,16 +465,13 @@ func (qct *QUICClientTransport) Dial(ctx context.Context) (net.Conn, error) {
 		qct.reconnectMu.Unlock()
 		return nil, net.ErrClosed
 	}
-	conn = qct.conn
-	if conn != nil && conn.Context().Err() != nil {
-		qct.conn = nil
-		conn = nil
-	}
+	conn, dead = qct.takeDeadHandleLocked()
 	qct.mu.Unlock()
+	_ = dead.close()
 
 	if conn == nil {
 		// 建立全新 QUIC 连接（耗时操作，在 reconnectMu 保护下只执行一次）
-		newConn, err := qct.dialNewConn(ctx)
+		newHandle, err := qct.dialNewConn(ctx)
 		if err != nil {
 			qct.reconnectMu.Unlock()
 			return nil, err
@@ -427,12 +480,14 @@ func (qct *QUICClientTransport) Dial(ctx context.Context) (net.Conn, error) {
 		if qct.closed {
 			qct.mu.Unlock()
 			qct.reconnectMu.Unlock()
-			newConn.CloseWithError(0, "transport closed")
+			_ = newHandle.close()
 			return nil, net.ErrClosed
 		}
-		qct.conn = newConn
+		prev := qct.handle
+		qct.handle = newHandle
 		qct.mu.Unlock()
-		conn = newConn
+		_ = prev.close()
+		conn = newHandle.conn
 	}
 
 	// 连接已就绪（来自二次检查或新建），立即释放 reconnectMu。
@@ -441,12 +496,9 @@ func (qct *QUICClientTransport) Dial(ctx context.Context) (net.Conn, error) {
 
 	stream, err := conn.OpenStreamSync(ctx) // 无锁调用，并发安全
 	if err != nil {
-		// 流开启失败（连接已死），清空缓存；调用方重试时将重新握手
-		qct.mu.Lock()
-		if qct.conn == conn {
-			qct.conn = nil
+		if conn.Context().Err() != nil || ctx.Err() == nil {
+			qct.dropHandleIfMatch(conn)
 		}
-		qct.mu.Unlock()
 		return nil, err
 	}
 	return &quicStreamConn{stream: stream, conn: conn}, nil
@@ -460,14 +512,11 @@ func (qct *QUICClientTransport) Close() error {
 		return nil
 	}
 	qct.closed = true
-	conn := qct.conn
-	qct.conn = nil
+	handle := qct.handle
+	qct.handle = nil
 	qct.mu.Unlock() // 先释放 mu，再调网络 I/O（CloseWithError 发送 CONNECTION_CLOSE 帧）
 
-	if conn != nil {
-		return conn.CloseWithError(0, "transport closed")
-	}
-	return nil
+	return handle.close()
 }
 
 // quicStreamWrapper wraps a QUIC stream to implement net.Conn
